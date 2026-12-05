@@ -1,0 +1,178 @@
+name: Fabriquer Lushi Explorer
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['explorer/**', '.github/workflows/explorer.yml']
+permissions:
+  contents: write
+concurrency:
+  group: lushi-explorer
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Creer le projet Android (Kotlin + Compose)
+        run: |
+          P=projet; A=$P/app/src/main
+          mkdir -p $A/java/com/lushipratique/explorer $A/res/xml $A/res/drawable $A/res/mipmap-anydpi-v26 $A/res/values
+          cp explorer/MainActivity.kt $A/java/com/lushipratique/explorer/MainActivity.kt
+          cat > $P/settings.gradle.kts <<'KTS'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "LushiExplorer"
+          include(":app")
+          KTS
+          cat > $P/build.gradle.kts <<'KTS'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          KTS
+          cat > $P/gradle.properties <<'PROP'
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          PROP
+          cat > $P/app/build.gradle.kts <<'KTS'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          val num = (System.getenv("NUM") ?: "1").toInt()
+          android {
+              namespace = "com.lushipratique.explorer"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.lushipratique.explorer"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = num
+                  versionName = "0.2.$num"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.09.03"))
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.6")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+          }
+          KTS
+          cat > $A/AndroidManifest.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+              <application
+                  android:label="Lushi Explorer"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:requestLegacyExternalStorage="true"
+                  android:allowBackup="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fichiers"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/chemins" />
+                  </provider>
+              </application>
+          </manifest>
+          XML
+          cat > $A/res/xml/chemins.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <external-path name="ext" path="." />
+              <cache-path name="cache" path="." />
+          </paths>
+          XML
+          cat > $A/res/values/couleurs.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources><color name="fond_icone">#0B3B46</color></resources>
+          XML
+          cat > $A/res/drawable/icone_avant.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#F59E0B" android:pathData="M32,36 L48,36 L54,42 L76,42 Q80,42 80,46 L80,72 Q80,76 76,76 L32,76 Q28,76 28,72 L28,40 Q28,36 32,36 Z" />
+              <path android:fillColor="#FCD34D" android:pathData="M28,50 L80,50 L80,72 Q80,76 76,76 L32,76 Q28,76 28,72 Z" />
+              <path android:fillColor="#0E7490" android:pathData="M44,58 L64,58 L64,62 L44,62 Z M44,66 L58,66 L58,70 L44,70 Z" />
+          </vector>
+          XML
+          cat > $A/res/mipmap-anydpi-v26/ic_launcher.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/fond_icone" />
+              <foreground android:drawable="@drawable/icone_avant" />
+          </adaptive-icon>
+          XML
+          for f in $(find $P -name '*.kts' -o -name '*.xml' -o -name '*.properties'); do sed -i 's/^          //' "$f"; done
+          echo "Projet pret :"; find $P -type f | sort
+      - name: Construire l APK
+        working-directory: projet
+        env:
+          NUM: ${{ github.run_number }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Signer avec la cle LushiPratique
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KS_ALIAS: ${{ secrets.KS_ALIAS }}
+        run: |
+          APK=projet/app/build/outputs/apk/debug/app-debug.apk
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > cle.p12
+            BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+            "$BT/zipalign" -p -f 4 "$APK" a.apk
+            "$BT/apksigner" sign --ks cle.p12 --ks-pass env:KS_PASS --ks-key-alias "${KS_ALIAS:-kalamu}" --key-pass env:KS_PASS --out lushi-explorer.apk a.apk
+            rm -f cle.p12 a.apk
+          else
+            cp "$APK" lushi-explorer.apk
+          fi
+          ls -la lushi-explorer.apk
+      - name: Publier dans une Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: explorer-v0.2.${{ github.run_number }}
+          name: Lushi Explorer 0.2.${{ github.run_number }}
+          files: lushi-explorer.apk

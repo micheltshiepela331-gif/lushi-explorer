@@ -9,6 +9,7 @@
 //                                Securite (analyse, quarantaine, empreinte),
 //                                Crypto (Keystore Android), Coffre, Prive,
 //                                Archives (ZIP, TAR, GZ), Familles (tri précis), Réception de partages,
+//                                Fenêtres flottantes (multitâche),
 //                                GitHub, ServeurWifi, Bilan,
 //                                Bureautique (Word, Excel, PowerPoint),
 //                                Nettoyage automatique, Performance (Booster),
@@ -88,10 +89,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
@@ -109,7 +114,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -295,6 +302,16 @@ data class Volume(val nom: String, val icone: String, val racine: File)
 data class PressePapiers(val fichiers: List<File>, val couper: Boolean)
 data class Conflit(val pp: PressePapiers, val noms: List<String>)
 data class Tache(val titre: String, val progression: Float, val detail: String)
+// --- Fenêtres dans l'application (comme sur un ordinateur) ---
+enum class TypeFenetre { FICHIER, COFFRE, NOTES }
+class Fenetre(val id: Int, val type: TypeFenetre, val titre: String, val icone: String, val fichier: File?) {
+    var x by mutableStateOf(0f)
+    var y by mutableStateOf(0f)
+    var l by mutableStateOf(320f)
+    var h by mutableStateOf(360f)
+    var reduite by mutableStateOf(false)
+    var agrandie by mutableStateOf(false)
+}
 data class EntreeArchive(val nom: String, val taille: Long, val dossier: Boolean)
 // total = -1 : format dont on ne peut pas lister le contenu (TAR, GZ)
 data class ApercuArchive(val fichier: File, val entrees: List<EntreeArchive>, val total: Int)
@@ -1610,6 +1627,47 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
     var alerte by mutableStateOf<Pair<File, Verdict>?>(null)
     var archive by mutableStateOf<ApercuArchive?>(null)
     var filtreFamille by mutableStateOf<Famille?>(null)
+    var fenetres by mutableStateOf(listOf<Fenetre>())
+    private var prochaineFenetre = 1
+
+    private fun ajouterFenetre(type: TypeFenetre, titre: String, icone: String, fichier: File?) {
+        val deja = fenetres.firstOrNull { it.type == type && it.fichier?.absolutePath == fichier?.absolutePath }
+        if (deja != null) { deja.reduite = false; auPremierPlan(deja); return }
+        val cfg = ctx.resources.configuration
+        val lw = cfg.screenWidthDp.toFloat()
+        val hw = (cfg.screenHeightDp - 120).toFloat().coerceAtLeast(300f)
+        val n = fenetres.size
+        val w = Fenetre(prochaineFenetre++, type, titre, icone, fichier)
+        w.l = (lw * 0.92f).coerceAtMost(560f)
+        w.h = (hw * 0.55f).coerceAtMost(640f)
+        w.x = ((lw - w.l) / 2 + (n % 5) * 14f).coerceIn(0f, (lw - 80f).coerceAtLeast(0f))
+        w.y = (24f + (n % 5) * 36f).coerceIn(0f, (hw - 80f).coerceAtLeast(0f))
+        fenetres = fenetres + w
+    }
+
+    fun ouvrirFenetreFichier(f: File) {
+        if (!f.isFile) return
+        ajouterFenetre(TypeFenetre.FICHIER, f.name, Famille.de(f.extension.lowercase(Locale.ROOT)).icone, f)
+    }
+    fun ouvrirFenetreCoffre() = ajouterFenetre(TypeFenetre.COFFRE, "Coffre à clés", "🔐", null)
+    fun ouvrirFenetreNotes() = ajouterFenetre(TypeFenetre.NOTES, "Bloc-notes", "📝", null)
+    fun auPremierPlan(w: Fenetre) { if (fenetres.lastOrNull()?.id != w.id) fenetres = fenetres.filter { it.id != w.id } + w }
+    fun fermerFenetre(w: Fenetre) { fenetres = fenetres.filter { it.id != w.id } }
+    fun fermerToutesFenetres() { fenetres = emptyList() }
+
+    var notes: String
+        get() = prefs.getString("blocNotes", "") ?: ""
+        set(v) { prefs.edit().putString("blocNotes", v).apply() }
+
+    fun copierTexteFichier(f: File) {
+        viewModelScope.launch {
+            val t = withContext(Dispatchers.IO) { try { Stockage.lireTexte(f) } catch (e: Exception) { null } }
+            if (t == null) { message = "Lecture impossible"; return@launch }
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText(f.name, t))
+            message = "📋 Tout le texte de « ${f.name} » est copié"
+        }
+    }
 
     // --- Onglets ---
     var onglets by mutableStateOf(listOf(Onglet(Stockage.racine)))
@@ -2820,6 +2878,7 @@ fun Explorateur(vm: ExplorerVM) {
     BackHandler(enabled = true) {
         when {
             tiroir.isOpen -> portee.launch { tiroir.close() }
+            vm.fenetres.any { !it.reduite } -> vm.fenetres.last { !it.reduite }.reduite = true
             vm.editeur != null -> vm.editeur = null
             vm.lecteur != null -> vm.lecteur = null
             vm.ecran != Ecran.EXPLORER -> vm.ecran = Ecran.EXPLORER
@@ -2961,8 +3020,157 @@ fun Explorateur(vm: ExplorerVM) {
 
     vm.lecteur?.let { f -> Lecteur(vm, f, ctx) }
     vm.editeur?.let { f -> Editeur(vm, f, ctx) }
+    CoucheFenetres(vm, ctx)
     vm.menuFichier?.let { f -> MenuFichier(vm, ctx, f, fermer = { vm.menuFichier = null }, demander = { dialogue = it }, partagerListe = { aPartager = it }, proprietes = { proprietes = it }) }
     vm.verdictOuvert?.let { (f, v) -> DialogueVerdict(vm, ctx, f, v, ouvrir = false) { vm.verdictOuvert = null } }
+}
+
+// ============================================================================
+//  Fenêtres flottantes : déplacer (barre de titre), agrandir, réduire (barre
+//  des tâches en bas), redimensionner (coin ◢), fermer (✕).
+// ============================================================================
+@Composable
+fun CoucheFenetres(vm: ExplorerVM, ctx: Context) {
+    val liste = vm.fenetres
+    if (liste.isEmpty()) return
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val lw = maxWidth.value
+        val hw = (maxHeight.value - 48f).coerceAtLeast(200f)
+        liste.filter { !it.reduite }.forEach { w -> key(w.id) { FenetreUi(vm, ctx, w, lw, hw) } }
+        Row(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(LushiNuit.copy(alpha = 0.94f))
+                .horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val devant = liste.lastOrNull { !it.reduite }?.id
+            liste.sortedBy { it.id }.forEach { w ->
+                Surface(
+                    onClick = {
+                        when {
+                            w.reduite -> { w.reduite = false; vm.auPremierPlan(w) }
+                            devant == w.id -> w.reduite = true
+                            else -> vm.auPremierPlan(w)
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (devant == w.id) LushiAmbre else Color.White.copy(alpha = if (w.reduite) 0.08f else 0.18f),
+                    modifier = Modifier.padding(2.dp)
+                ) {
+                    Text("${w.icone} ${w.titre}", color = if (devant == w.id) LushiNuit else Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 150.dp).padding(horizontal = 10.dp, vertical = 9.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FenetreUi(vm: ExplorerVM, ctx: Context, w: Fenetre, lw: Float, hw: Float) {
+    val x = if (w.agrandie) 0f else w.x
+    val y = if (w.agrandie) 0f else w.y
+    val l = if (w.agrandie) lw else w.l.coerceAtMost(lw)
+    val h = if (w.agrandie) hw else w.h.coerceAtMost(hw)
+    val f = w.fichier
+    val texte = f != null && Famille.de(f.extension.lowercase(Locale.ROOT)) in setOf(Famille.TEXTE, Famille.CODE, Famille.HTML, Famille.JS, Famille.CSS)
+    Surface(
+        Modifier.offset(x.dp, y.dp).size(l.dp, h.dp)
+            .pointerInput(w.id) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false); vm.auPremierPlan(w) } },
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 14.dp,
+        border = BorderStroke(1.dp, LushiNuit.copy(alpha = 0.35f))
+    ) {
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.fillMaxWidth().background(LushiNuit)
+                    .pointerInput(w.id, lw, hw) {
+                        detectDragGestures { change, d ->
+                            change.consume()
+                            if (!w.agrandie) {
+                                w.x = (w.x + d.x / density).coerceIn(-(w.l - 80f), lw - 80f)
+                                w.y = (w.y + d.y / density).coerceIn(0f, (hw - 40f).coerceAtLeast(0f))
+                            }
+                        }
+                    }
+                    .padding(start = 8.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("${w.icone} ${w.titre}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (texte && f != null) BoutonTexte("📋", Color.White) { vm.copierTexteFichier(f) }
+                BoutonTexte("—", Color.White) { w.reduite = true }
+                BoutonTexte(if (w.agrandie) "❐" else "□", Color.White) { w.agrandie = !w.agrandie }
+                BoutonTexte("✕", Color.White) { vm.fermerFenetre(w) }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) { ContenuFenetre(vm, ctx, w) }
+            if (!w.agrandie) {
+                Box(Modifier.fillMaxWidth().height(22.dp)) {
+                    Box(
+                        Modifier.align(Alignment.BottomEnd).size(34.dp, 22.dp)
+                            .pointerInput(w.id, lw, hw) {
+                                detectDragGestures { change, d ->
+                                    change.consume()
+                                    w.l = (w.l + d.x / density).coerceIn(220f, lw)
+                                    w.h = (w.h + d.y / density).coerceIn(180f, hw)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) { Text("◢", color = LushiGris, fontSize = 16.sp) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ContenuFenetre(vm: ExplorerVM, ctx: Context, w: Fenetre) {
+    when (w.type) {
+        TypeFenetre.COFFRE -> EcranCoffre(vm, ctx)
+        TypeFenetre.NOTES -> BlocNotes(vm)
+        TypeFenetre.FICHIER -> {
+            val f = w.fichier ?: return
+            if (!f.exists()) { Text("Ce fichier n'existe plus.", Modifier.padding(16.dp)); return }
+            val ext = f.extension.lowercase(Locale.ROOT)
+            val cat = Categorie.de(ext)
+            when {
+                ext in Bureautique.EXTS || ext == "csv" || ext == "tsv" -> LecteurBureau(f)
+                ext == "pdf" -> LecteurPdf(f)
+                cat == Categorie.IMAGE -> LecteurImage(vm, f)
+                cat == Categorie.VIDEO || cat == Categorie.AUDIO -> LecteurMedia(f, cat == Categorie.AUDIO)
+                else -> TexteSelectionnable(f)
+            }
+        }
+    }
+}
+
+// Texte qu'on peut sélectionner au doigt pour copier un morceau (une clé, une adresse…)
+@Composable
+fun TexteSelectionnable(f: File) {
+    val texte by produceState<String?>(null, f.absolutePath) {
+        value = withContext(Dispatchers.IO) {
+            try { if (f.length() > 2L * 1024 * 1024) "Fichier trop grand pour une fenêtre (plus de 2 Mo). Ouvre-le en plein écran." else Stockage.lireTexte(f) }
+            catch (e: Exception) { "Lecture impossible : ${e.message}" }
+        }
+    }
+    val t = texte
+    if (t == null) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }; return }
+    SelectionContainer(Modifier.fillMaxSize()) {
+        Text(t, fontFamily = FontFamily.Monospace, fontSize = 12.sp, modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp))
+    }
+}
+
+@Composable
+fun BlocNotes(vm: ExplorerVM) {
+    var t by remember { mutableStateOf(vm.notes) }
+    Column(Modifier.fillMaxSize().padding(8.dp)) {
+        OutlinedTextField(
+            value = t,
+            onValueChange = { t = it; vm.notes = it },
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            placeholder = { Text("Colle ou écris ici ce que tu veux garder sous la main…") }
+        )
+        Text("Non chiffré : les mots de passe et les clés vont dans le coffre 🔐.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+    }
 }
 
 @Composable
@@ -3180,6 +3388,10 @@ fun BarreCommandes(vm: ExplorerVM, ctx: Context, demander: (String) -> Unit, pro
                         DropdownMenuItem(text = { Text("📄  Enregistrer en PDF") }, enabled = n > 0 && (sel.size == 1 && Pdf.convertible(sel[0]) || sel.all { Categorie.de(it.extension.lowercase(Locale.ROOT)) == Categorie.IMAGE }), onClick = { menuPlus = false; vm.enregistrerPdf(sel, false, ctx); vm.aucun() })
                         DropdownMenuItem(text = { Text("⭐  Ajouter / retirer des favoris") }, enabled = n == 1, onClick = { menuPlus = false; vm.basculerFavori(sel[0]) })
                         DropdownMenuItem(text = { Text("📦  Extraire l'archive") }, enabled = n == 1 && Archives.extractible(sel[0]), onClick = { menuPlus = false; vm.extraire(sel[0]) })
+                        DropdownMenuItem(text = { Text("🗗  Ouvrir en fenêtre") }, enabled = n > 0 && sel.any { it.isFile }, onClick = { menuPlus = false; sel.filter { it.isFile }.take(6).forEach { vm.ouvrirFenetreFichier(it) }; vm.aucun() })
+                        DropdownMenuItem(text = { Text("🔐  Coffre à clés en fenêtre") }, onClick = { menuPlus = false; vm.ouvrirFenetreCoffre() })
+                        DropdownMenuItem(text = { Text("📝  Bloc-notes en fenêtre") }, onClick = { menuPlus = false; vm.ouvrirFenetreNotes() })
+                        if (vm.fenetres.isNotEmpty()) DropdownMenuItem(text = { Text("✖️  Fermer toutes les fenêtres") }, onClick = { menuPlus = false; vm.fermerToutesFenetres() })
                         DropdownMenuItem(text = { Text("☑️  Sélectionner le même type") }, enabled = n > 0, onClick = { menuPlus = false; vm.selectionnerMemeType() })
                         DropdownMenuItem(text = { Text("🔁  Inverser la sélection") }, onClick = { menuPlus = false; vm.inverserSelection() })
                         DropdownMenuItem(text = { Text("🗂️  Ranger ce dossier par type") }, enabled = !vm.dansCorbeille && vm.resultats == null, onClick = { menuPlus = false; vm.rangerDossier() })
@@ -3541,6 +3753,7 @@ fun Lecteur(vm: ExplorerVM, f: File, ctx: Context) {
                 BoutonIcone(Icons.AutoMirrored.Filled.ArrowBack, "Fermer", Color.White) { vm.lecteur = null }
                 Text(f.name, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 if (ext in EXT_TEXTE && ext != "csv" && ext != "tsv" && f.canWrite()) BoutonTexte("✏️", Color.White) { vm.lecteur = null; vm.editeur = f }
+                BoutonTexte("🗗", Color.White) { vm.lecteur = null; vm.ouvrirFenetreFichier(f) }
                 BoutonTexte("📤", Color.White) { partager(ctx, listOf(f)) }
                 BoutonTexte("📲", Color.White) { ouvrirFichier(ctx, f) }
                 BoutonTexte("⋮", Color.White) { vm.menuFichier = f }
@@ -4307,6 +4520,7 @@ fun MenuFichier(vm: ExplorerVM, ctx: Context, f: File, fermer: () -> Unit, deman
             HorizontalDivider(Modifier.padding(vertical = 6.dp))
             val fin: (() -> Unit) -> Unit = { action -> fermer(); action() }
             if (!ouvertDansLecteur) EntreeMenu("📂", "Ouvrir") { fin { if (f.isDirectory) vm.ouvrirDossier(f) else vm.ouvrir(f, ctx) } }
+            if (f.isFile) EntreeMenu("🗗", "Ouvrir dans une fenêtre") { fin { vm.lecteur = null; vm.ouvrirFenetreFichier(f) } }
             if (f.isFile) EntreeMenu("📲", "Ouvrir avec une autre application…") { fin { ouvrirFichier(ctx, f) } }
             if (vm.lecteur == null && vm.ecran == Ecran.EXPLORER) EntreeMenu("☑️", "Sélectionner (pour en choisir plusieurs)") { fin { vm.selection = vm.selection + f.absolutePath } }
             HorizontalDivider(Modifier.padding(vertical = 4.dp))

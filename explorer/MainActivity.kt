@@ -8,7 +8,8 @@
 //    2. Services ............... Stockage (disques, corbeille), Miniatures,
 //                                Securite (analyse, quarantaine, empreinte),
 //                                Crypto (Keystore Android), Coffre, Prive,
-//                                Archives (ZIP), GitHub, ServeurWifi, Bilan,
+//                                Archives (ZIP, TAR, GZ), Familles (tri précis), Réception de partages,
+//                                GitHub, ServeurWifi, Bilan,
 //                                Bureautique (Word, Excel, PowerPoint),
 //                                Nettoyage automatique, Performance (Booster),
 //                                Antivirus, Pdf, Scanner
@@ -65,6 +66,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.os.storage.StorageManager
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -177,6 +179,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.zip.GZIPInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -258,7 +261,7 @@ enum class Categorie(val libelle: String, val couleur: Color, val icone: String,
     AUDIO("Audio", Color(0xFF9333EA), "🎵", setOf("mp3", "wav", "ogg", "m4a", "aac", "opus", "amr", "flac")),
     VIDEO("Vidéo", Color(0xFFDC2626), "🎬", setOf("mp4", "3gp", "mkv", "webm", "avi", "mov")),
     APPLI("Application", Color(0xFF0D9488), "📦", setOf("apk", "aab", "xapk", "apks")),
-    ARCHIVE("Archive", Color(0xFFA16207), "🗜️", setOf("zip", "rar", "7z", "tar", "gz")),
+    ARCHIVE("Archive", Color(0xFFA16207), "🗜️", setOf("zip", "rar", "7z", "tar", "gz", "tgz")),
     AUTRE("Fichier", Color(0xFF475569), "📃", emptySet());
 
     companion object { fun de(ext: String): Categorie = values().firstOrNull { ext in it.exts } ?: AUTRE }
@@ -266,11 +269,35 @@ enum class Categorie(val libelle: String, val couleur: Color, val icone: String,
 
 val EXT_TEXTE = setOf("txt", "md", "csv", "tsv", "log", "ini", "toml", "properties") + Categorie.CODE.exts
 
+// Familles précises, pour trier, filtrer, sélectionner et ranger (Word, Excel, HTML, JavaScript…)
+enum class Famille(val libelle: String, val icone: String, val exts: Set<String>) {
+    WORD("Word", "📝", setOf("doc", "docx", "docm", "dot", "dotx", "odt", "rtf")),
+    EXCEL("Excel", "📊", setOf("xls", "xlsx", "xlsm", "xlt", "xltx", "ods", "csv", "tsv")),
+    POWERPOINT("PowerPoint", "📽️", setOf("ppt", "pptx", "pptm", "pps", "ppsx", "odp")),
+    PDF("PDF", "📕", setOf("pdf")),
+    HTML("HTML", "🌐", setOf("html", "htm", "xhtml")),
+    JS("JavaScript", "🟨", setOf("js", "mjs", "cjs", "jsx", "ts", "tsx")),
+    CSS("CSS", "🎨", setOf("css", "scss", "sass", "less")),
+    TEXTE("Texte", "📃", setOf("txt", "md", "log", "epub")),
+    CODE("Autre code", "💻", setOf("json", "xml", "yml", "yaml", "py", "java", "kt", "kts", "c", "cpp", "h", "cs", "php", "sql", "sh", "bat", "dart", "go", "rs", "rb", "vue", "gradle", "properties", "toml", "ini")),
+    APK("Applications", "📦", setOf("apk", "aab", "xapk", "apks")),
+    IMAGE("Images", "🖼️", Categorie.IMAGE.exts + "svg"),
+    VIDEO("Vidéos", "🎬", Categorie.VIDEO.exts),
+    AUDIO("Audio", "🎵", Categorie.AUDIO.exts),
+    ARCHIVE("Archives", "🗜️", Categorie.ARCHIVE.exts),
+    AUTRE("Autres", "📁", emptySet());
+
+    companion object { fun de(ext: String): Famille = values().firstOrNull { ext in it.exts } ?: AUTRE }
+}
+
 class Onglet(depart: File) { var dossier by mutableStateOf(depart); val precedents = ArrayDeque<File>(); val suivants = ArrayDeque<File>() }
 data class Volume(val nom: String, val icone: String, val racine: File)
 data class PressePapiers(val fichiers: List<File>, val couper: Boolean)
 data class Conflit(val pp: PressePapiers, val noms: List<String>)
 data class Tache(val titre: String, val progression: Float, val detail: String)
+data class EntreeArchive(val nom: String, val taille: Long, val dossier: Boolean)
+// total = -1 : format dont on ne peut pas lister le contenu (TAR, GZ)
+data class ApercuArchive(val fichier: File, val entrees: List<EntreeArchive>, val total: Int)
 data class Raccourci(val icone: String, val nom: String, val dossier: File)
 data class Verdict(val niveau: Int, val raisons: List<String>)
 data class Cle(val id: String, val nom: String, val type: String, val valeur: String, val note: String)
@@ -584,6 +611,117 @@ object Crypto {
 
 // --- Archives ZIP ---
 object Archives {
+    // Formats que Lushi Explorer sait ouvrir et extraire lui-même
+    fun extractible(f: File): Boolean {
+        val n = f.name.lowercase(Locale.ROOT)
+        return f.isFile && (n.endsWith(".zip") || n.endsWith(".tar") || n.endsWith(".gz") || n.endsWith(".tgz"))
+    }
+
+    fun nomDossier(f: File): String {
+        var n = f.name
+        for (s in listOf(".zip", ".tgz", ".gz", ".tar")) if (n.lowercase(Locale.ROOT).endsWith(s)) n = n.dropLast(s.length)
+        return n.ifEmpty { "Archive" }
+    }
+
+    fun lister(f: File): ApercuArchive {
+        if (!f.name.lowercase(Locale.ROOT).endsWith(".zip")) return ApercuArchive(f, emptyList(), -1)
+        return ZipFile(f).use { z ->
+            val l = z.entries().asSequence().take(500).map { EntreeArchive(it.name, it.size.coerceAtLeast(0L), it.isDirectory) }.toList()
+            ApercuArchive(f, l, z.size())
+        }
+    }
+
+    // Sort un seul fichier d'un ZIP, pour l'ouvrir sans tout extraire
+    fun extraireUn(zip: File, nom: String, dest: File): File = ZipFile(zip).use { z ->
+        val e = z.getEntry(nom) ?: throw IllegalArgumentException("introuvable")
+        val sortie = File(dest, File(nom).name)
+        z.getInputStream(e).use { i -> FileOutputStream(sortie).use { o -> i.copyTo(o) } }
+        sortie
+    }
+
+    fun extraireTout(f: File, dest: File, avance: (String) -> Unit): Int {
+        val n = f.name.lowercase(Locale.ROOT)
+        return when {
+            n.endsWith(".tar.gz") || n.endsWith(".tgz") -> extraireTar(f, dest, true, avance)
+            n.endsWith(".tar") -> extraireTar(f, dest, false, avance)
+            n.endsWith(".gz") -> {
+                val sortie = File(dest, f.name.dropLast(3).ifEmpty { "fichier" })
+                avance(sortie.name)
+                GZIPInputStream(FileInputStream(f).buffered()).use { i -> FileOutputStream(sortie).use { o -> i.copyTo(o) } }
+                1
+            }
+            else -> extraire(f, dest, avance)
+        }
+    }
+
+    private fun lireTout(s: java.io.InputStream, b: ByteArray): Boolean {
+        var lu = 0
+        while (lu < b.size) { val r = s.read(b, lu, b.size - lu); if (r < 0) return false; lu += r }
+        return true
+    }
+
+    private fun sauter(s: java.io.InputStream, n: Long) {
+        var reste = n
+        val tampon = ByteArray(8192)
+        while (reste > 0) { val r = s.read(tampon, 0, minOf(reste, 8192L).toInt()); if (r < 0) break; reste -= r }
+    }
+
+    private fun copierN(s: java.io.InputStream, o: java.io.OutputStream, n: Long) {
+        var reste = n
+        val tampon = ByteArray(8192)
+        while (reste > 0) { val r = s.read(tampon, 0, minOf(reste, 8192L).toInt()); if (r < 0) break; o.write(tampon, 0, r); reste -= r }
+    }
+
+    fun extraireTar(f: File, dest: File, gz: Boolean, avance: (String) -> Unit): Int {
+        var n = 0
+        val base = dest.canonicalPath
+        val brut: java.io.InputStream = FileInputStream(f).buffered()
+        val flux: java.io.InputStream = if (gz) GZIPInputStream(brut) else brut
+        flux.use { s ->
+            val tete = ByteArray(512)
+            var nomLong: String? = null
+            while (true) {
+                if (!lireTout(s, tete)) break
+                if (tete.all { it == 0.toByte() }) break
+                var nom = String(tete, 0, 100, Charsets.UTF_8).substringBefore('\u0000')
+                if (String(tete, 257, 5, Charsets.US_ASCII) == "ustar") {
+                    val prefixe = String(tete, 345, 155, Charsets.UTF_8).substringBefore('\u0000')
+                    if (prefixe.isNotEmpty()) nom = "$prefixe/$nom"
+                }
+                val tailleTxt = String(tete, 124, 12, Charsets.US_ASCII).trim { it <= ' ' || it == '\u0000' }
+                val taille = if (tailleTxt.isEmpty()) 0L else tailleTxt.toLong(8)
+                val type = tete[156].toInt().toChar()
+                nomLong?.let { nom = it; nomLong = null }
+                val bloc = ((taille + 511) / 512) * 512
+                when (type) {
+                    'L' -> {
+                        val b = ByteArray(taille.toInt())
+                        lireTout(s, b)
+                        nomLong = String(b, Charsets.UTF_8).substringBefore('\u0000')
+                        sauter(s, bloc - taille)
+                    }
+                    '5' -> {
+                        val d = File(dest, nom)
+                        if (d.canonicalPath.startsWith(base)) d.mkdirs()
+                        sauter(s, bloc)
+                    }
+                    '0', '\u0000', '7' -> {
+                        val sortie = File(dest, nom)
+                        if (nom.isNotEmpty() && sortie.canonicalPath.startsWith(base + File.separator)) {
+                            sortie.parentFile?.mkdirs()
+                            avance(nom)
+                            FileOutputStream(sortie).use { o -> copierN(s, o, taille) }
+                            n++
+                            sauter(s, bloc - taille)
+                        } else sauter(s, bloc)
+                    }
+                    else -> sauter(s, bloc)
+                }
+            }
+        }
+        return n
+    }
+
     fun compresser(sources: List<File>, dest: File, avance: (String) -> Unit) {
         ZipOutputStream(FileOutputStream(dest).buffered()).use { z ->
             fun ajouter(f: File, chemin: String) {
@@ -950,6 +1088,18 @@ object Nettoyage {
         d.listFiles()?.filter { it.isFile && !it.name.startsWith(".") && it.extension.lowercase(Locale.ROOT) !in partiels && maintenant - it.lastModified() > 10 * 60 * 1000 }?.forEach { f ->
             val cat = Categorie.de(f.extension.lowercase(Locale.ROOT))
             val sous = File(d, RANGEMENT[cat] ?: "Autres"); sous.mkdirs()
+            val dest = Stockage.nomLibre(sous, f.name)
+            if (Stockage.deplacer(f, dest)) { paires.add(Pair(f, dest)); n++ }
+        }
+        return n
+    }
+
+    // Range tout de suite les fichiers d'un dossier dans des sous-dossiers précis : Word, Excel, HTML, JavaScript…
+    fun rangerParFamille(d: File, paires: MutableList<Pair<File, File>>): Int {
+        var n = 0
+        d.listFiles()?.filter { it.isFile && !it.name.startsWith(".") && it.extension.lowercase(Locale.ROOT) !in partiels }?.forEach { f ->
+            val fam = Famille.de(f.extension.lowercase(Locale.ROOT))
+            val sous = File(d, fam.libelle); sous.mkdirs()
             val dest = Stockage.nomLibre(sous, f.name)
             if (Stockage.deplacer(f, dest)) { paires.add(Pair(f, dest)); n++ }
         }
@@ -1458,6 +1608,8 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
     var lecteur by mutableStateOf<File?>(null)
     var editeur by mutableStateOf<File?>(null)
     var alerte by mutableStateOf<Pair<File, Verdict>?>(null)
+    var archive by mutableStateOf<ApercuArchive?>(null)
+    var filtreFamille by mutableStateOf<Famille?>(null)
 
     // --- Onglets ---
     var onglets by mutableStateOf(listOf(Onglet(Stockage.racine)))
@@ -1498,7 +1650,7 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
         val o = ongletCourant
         if (historique && f.absolutePath != dossier.absolutePath) { o.precedents.addLast(dossier); o.suivants.clear() }
         dossier = f; o.dossier = f
-        selection = emptySet(); filtre = ""; resultats = null
+        selection = emptySet(); filtre = ""; resultats = null; filtreFamille = null
         majHistorique(); actualiser()
     }
 
@@ -1506,7 +1658,7 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
         val o = ongletCourant
         val p = o.precedents.removeLastOrNull() ?: return false
         o.suivants.addLast(dossier); dossier = p; o.dossier = p
-        selection = emptySet(); filtre = ""; resultats = null
+        selection = emptySet(); filtre = ""; resultats = null; filtreFamille = null
         majHistorique(); actualiser(); return true
     }
 
@@ -1514,7 +1666,7 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
         val o = ongletCourant
         val s = o.suivants.removeLastOrNull() ?: return
         o.precedents.addLast(dossier); dossier = s; o.dossier = s
-        selection = emptySet(); filtre = ""; resultats = null
+        selection = emptySet(); filtre = ""; resultats = null; filtreFamille = null
         majHistorique(); actualiser()
     }
 
@@ -1529,13 +1681,13 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
 
     fun nouvelOnglet(f: File = dossier) {
         onglets = onglets + Onglet(f); actif = onglets.size - 1
-        dossier = f; selection = emptySet(); filtre = ""; resultats = null; ecran = Ecran.EXPLORER
+        dossier = f; selection = emptySet(); filtre = ""; resultats = null; filtreFamille = null; ecran = Ecran.EXPLORER
         majHistorique(); actualiser()
     }
 
     fun changerOnglet(i: Int) {
         if (i !in onglets.indices) return
-        actif = i; dossier = onglets[i].dossier; selection = emptySet(); filtre = ""; resultats = null; ecran = Ecran.EXPLORER
+        actif = i; dossier = onglets[i].dossier; selection = emptySet(); filtre = ""; resultats = null; filtreFamille = null; ecran = Ecran.EXPLORER
         majHistorique(); actualiser()
     }
 
@@ -1583,9 +1735,10 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
 
     fun visibles(): List<Element> {
         resultats?.let { r -> val c = filtreCat; return if (c == null) r else r.filter { !it.dossier && Categorie.de(it.ext) == c } }
-        if (filtre.isBlank()) return elements
         val q = filtre.trim().lowercase(Locale.ROOT)
-        return elements.filter { it.nom.lowercase(Locale.ROOT).contains(q) }
+        val base = if (q.isEmpty()) elements else elements.filter { it.nom.lowercase(Locale.ROOT).contains(q) }
+        val fam = filtreFamille ?: return base
+        return base.filter { !it.dossier && Famille.de(it.ext) == fam }
     }
 
     fun chercherPartout() {
@@ -1613,6 +1766,85 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
     fun basculer(e: Element) { selection = if (e.chemin in selection) selection - e.chemin else selection + e.chemin }
     fun toutSelectionner() { selection = visibles().map { it.chemin }.toSet() }
     fun aucun() { selection = emptySet() }
+    fun inverserSelection() { selection = visibles().map { it.chemin }.toSet() - selection }
+    fun selectionnerMemeType() {
+        val fams = selectionnes().filter { it.isFile }.map { Famille.de(it.extension.lowercase(Locale.ROOT)) }.toSet()
+        if (fams.isEmpty()) return
+        selection = selection + visibles().filter { !it.dossier && Famille.de(it.ext) in fams }.map { it.chemin }
+        message = "☑️ ${selection.size} élément(s) sélectionné(s) : " + fams.joinToString(", ") { it.libelle }
+    }
+
+    fun rangerDossier() {
+        val d = dossier
+        selection = emptySet(); filtreFamille = null
+        travail = viewModelScope.launch {
+            tache = Tache("Rangement par type", -1f, d.name)
+            val paires = mutableListOf<Pair<File, File>>()
+            val n = withContext(Dispatchers.IO) { try { Nettoyage.rangerParFamille(d, paires) } catch (e: Exception) { 0 } }
+            tache = null
+            if (paires.isNotEmpty()) { annulables.addLast(Action.Deplacer(paires)); dernierAnnulable = "Ranger" }
+            message = if (n > 0) "🗂️ $n fichier(s) rangé(s) par type (Word, Excel, HTML, JavaScript…). Tu peux annuler." else "Rien à ranger : les fichiers sont déjà dans des dossiers."
+            actualiser()
+        }
+    }
+
+    // --- Recevoir des fichiers partagés depuis d'autres applications (WhatsApp, Chrome, Gmail…) ---
+    private fun nomDepuisUri(u: Uri): String {
+        val n = try {
+            ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        } catch (e: Exception) { null }
+        return (n ?: u.lastPathSegment?.substringAfterLast('/') ?: "fichier-${System.currentTimeMillis()}").replace('/', '_').ifBlank { "fichier-${System.currentTimeMillis()}" }
+    }
+
+    fun recevoir(intent: Intent?) {
+        if (intent == null) return
+        val uris = mutableListOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val u: Uri? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java) else intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                if (u != null) uris.add(u)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val l: List<Uri>? = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java) else intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                if (l != null) uris.addAll(l)
+            }
+            else -> return
+        }
+        val texte = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (uris.isEmpty() && texte.isNullOrBlank()) return
+        viewModelScope.launch {
+            tache = Tache("Réception", -1f, "")
+            val base = File(Stockage.racine, "Lushi Reçus")
+            val recus = withContext(Dispatchers.IO) {
+                val l = mutableListOf<File>()
+                for (u in uris) {
+                    try {
+                        val nom = nomDepuisUri(u)
+                        val d = File(base, Famille.de(nom.substringAfterLast('.', "").lowercase(Locale.ROOT)).libelle)
+                        d.mkdirs()
+                        val dest = Stockage.nomLibre(d, nom)
+                        ctx.contentResolver.openInputStream(u)?.use { i -> FileOutputStream(dest).use { o -> i.copyTo(o) } }
+                        if (dest.exists()) l.add(dest)
+                    } catch (e: Exception) { }
+                }
+                if (uris.isEmpty() && texte != null) {
+                    try {
+                        val d = File(base, Famille.TEXTE.libelle); d.mkdirs()
+                        val dest = Stockage.nomLibre(d, "Texte reçu " + SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.FRANCE).format(Date()) + ".txt")
+                        dest.writeText(texte); l.add(dest)
+                    } catch (e: Exception) { }
+                }
+                l
+            }
+            tache = null
+            if (recus.isNotEmpty()) {
+                ouvrirDossier(if (recus.size == 1) (recus[0].parentFile ?: base) else base)
+                message = "📥 ${recus.size} fichier(s) reçu(s), rangé(s) dans « Lushi Reçus » par type"
+            } else message = "Rien n'a pu être reçu. Vérifie que Lushi Explorer a l'accès à tous les fichiers."
+        }
+    }
     fun selectionnes(): List<File> = selection.map { File(it) }
 
     // --- Ouvrir : lecteur intégré, avec contrôle de sécurité ---
@@ -1631,6 +1863,7 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
             ext in Bureautique.EXTS || ext == "csv" || ext == "tsv" -> lecteur = f
             ext == "pdf" || cat == Categorie.IMAGE || cat == Categorie.VIDEO || cat == Categorie.AUDIO -> lecteur = f
             ext in EXT_TEXTE && f.length() < 3L * 1024 * 1024 -> lecteur = f
+            Archives.extractible(f) -> apercuArchive(f)
             else -> ouvrirFichier(ctxUi, f)
         }
     }
@@ -1838,14 +2071,34 @@ class ExplorerVM(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun apercuArchive(f: File) {
+        viewModelScope.launch {
+            val a = withContext(Dispatchers.IO) { try { Archives.lister(f) } catch (e: Exception) { null } }
+            if (a == null) message = "Cette archive est abîmée ou protégée par un mot de passe" else archive = a
+        }
+    }
+
+    fun ouvrirDansArchive(a: ApercuArchive, e: EntreeArchive, ctxUi: Context) {
+        viewModelScope.launch {
+            val f = withContext(Dispatchers.IO) {
+                try {
+                    val d = File(ctx.cacheDir, "apercu-archive")
+                    d.deleteRecursively(); d.mkdirs()
+                    Archives.extraireUn(a.fichier, e.nom, d)
+                } catch (x: Exception) { null }
+            }
+            if (f == null) message = "Impossible d'ouvrir ce fichier" else { archive = null; ouvrir(f, ctxUi) }
+        }
+    }
+
     fun extraire(zip: File) {
-        val dest = Stockage.nomLibre(zip.parentFile ?: dossier, zip.nameWithoutExtension)
+        val dest = Stockage.nomLibre(zip.parentFile ?: dossier, Archives.nomDossier(zip))
         selection = emptySet()
         travail = viewModelScope.launch {
             tache = Tache("Extraction", -1f, zip.name)
-            val n = withContext(Dispatchers.IO) { try { dest.mkdirs(); Archives.extraire(zip, dest) { x -> tache = Tache("Extraction", -1f, x) } } catch (e: Exception) { -1 } }
+            val n = withContext(Dispatchers.IO) { try { dest.mkdirs(); Archives.extraireTout(zip, dest) { x -> tache = Tache("Extraction", -1f, x) } } catch (e: Exception) { -1 } }
             tache = null
-            message = if (n >= 0) "📦 $n fichier(s) extrait(s) dans « ${dest.name} »" else "Ce ZIP est abîmé ou protégé"
+            message = if (n >= 0) "📦 $n fichier(s) extrait(s) dans « ${dest.name} »" else "Cette archive est abîmée ou protégée par un mot de passe"
             actualiser()
         }
     }
@@ -2500,6 +2753,13 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.parseColor("#0B3B46")
         setContent { LushiTheme(vm.theme) { Racine(vm, demanderAcces = { demanderAcces() }) } }
+        if (savedInstanceState == null) vm.recevoir(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        vm.recevoir(intent)
     }
 
     override fun onResume() { super.onResume(); vm.revenirApp(); vm.verifierAcces() }
@@ -2659,6 +2919,41 @@ fun Explorateur(vm: ExplorerVM) {
     }
 
     vm.alerte?.let { (f, v) -> DialogueVerdict(vm, ctx, f, v, ouvrir = true) { vm.alerte = null } }
+
+    vm.archive?.let { a ->
+        AlertDialog(
+            onDismissRequest = { vm.archive = null },
+            title = { Text("🗜️ " + a.fichier.name) },
+            text = {
+                Column {
+                    Text(
+                        if (a.total >= 0) "${a.total} élément(s) · ${taille(a.fichier.length())}"
+                        else "Archive ${a.fichier.extension.uppercase(Locale.ROOT)} · ${taille(a.fichier.length())}"
+                    )
+                    if (a.total >= 0) {
+                        Text("Touche un fichier pour l'ouvrir sans tout extraire.", fontSize = 12.sp, color = Color.Gray)
+                        LazyColumn(Modifier.heightIn(max = 320.dp).padding(top = 8.dp)) {
+                            items(a.entrees) { e ->
+                                Row(
+                                    Modifier.fillMaxWidth().clickable(enabled = !e.dossier) { vm.ouvrirDansArchive(a, e, ctx) }.padding(vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(if (e.dossier) "📁" else Categorie.de(e.nom.substringAfterLast('.', "").lowercase(Locale.ROOT)).icone, Modifier.padding(end = 8.dp))
+                                    Text(e.nom, Modifier.weight(1f), maxLines = 2, fontSize = 14.sp)
+                                    if (!e.dossier) Text(taille(e.taille), fontSize = 12.sp, color = Color.Gray)
+                                }
+                            }
+                        }
+                        if (a.total > a.entrees.size) Text("… et ${a.total - a.entrees.size} autre(s)", fontSize = 12.sp)
+                    } else {
+                        Text("Le contenu de ce format ne s'affiche pas encore, mais Lushi Explorer peut tout extraire.", fontSize = 12.sp, color = Color.Gray)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { val f = a.fichier; vm.archive = null; vm.extraire(f) }) { Text("📦 Tout extraire ici") } },
+            dismissButton = { TextButton(onClick = { vm.archive = null }) { Text("Fermer") } }
+        )
+    }
 
     aPartager?.let { l -> FeuillePartage(vm, ctx, l, fermer = { aPartager = null }, github = { vm.selection = l.map { it.absolutePath }.toSet(); dialogue = "github" }) }
 
@@ -2884,7 +3179,10 @@ fun BarreCommandes(vm: ExplorerVM, ctx: Context, demander: (String) -> Unit, pro
                         DropdownMenuItem(text = { Text("🗜️  Compresser en ZIP") }, enabled = n > 0, onClick = { menuPlus = false; vm.compresser() })
                         DropdownMenuItem(text = { Text("📄  Enregistrer en PDF") }, enabled = n > 0 && (sel.size == 1 && Pdf.convertible(sel[0]) || sel.all { Categorie.de(it.extension.lowercase(Locale.ROOT)) == Categorie.IMAGE }), onClick = { menuPlus = false; vm.enregistrerPdf(sel, false, ctx); vm.aucun() })
                         DropdownMenuItem(text = { Text("⭐  Ajouter / retirer des favoris") }, enabled = n == 1, onClick = { menuPlus = false; vm.basculerFavori(sel[0]) })
-                        DropdownMenuItem(text = { Text("📦  Extraire le ZIP") }, enabled = n == 1 && sel[0].extension.lowercase(Locale.ROOT) == "zip", onClick = { menuPlus = false; vm.extraire(sel[0]) })
+                        DropdownMenuItem(text = { Text("📦  Extraire l'archive") }, enabled = n == 1 && Archives.extractible(sel[0]), onClick = { menuPlus = false; vm.extraire(sel[0]) })
+                        DropdownMenuItem(text = { Text("☑️  Sélectionner le même type") }, enabled = n > 0, onClick = { menuPlus = false; vm.selectionnerMemeType() })
+                        DropdownMenuItem(text = { Text("🔁  Inverser la sélection") }, onClick = { menuPlus = false; vm.inverserSelection() })
+                        DropdownMenuItem(text = { Text("🗂️  Ranger ce dossier par type") }, enabled = !vm.dansCorbeille && vm.resultats == null, onClick = { menuPlus = false; vm.rangerDossier() })
                         DropdownMenuItem(text = { Text("🔒  Mettre dans le dossier privé") }, enabled = n > 0, onClick = { menuPlus = false; demander("prive") })
                         if (vm.modeDev) DropdownMenuItem(text = { Text("🐙  Envoyer sur GitHub") }, enabled = n > 0 && sel.all { it.isFile }, onClick = { menuPlus = false; demander("github") })
                         DropdownMenuItem(text = { Text("📑  Ouvrir dans un nouvel onglet") }, enabled = n == 1 && sel[0].isDirectory, onClick = { menuPlus = false; vm.nouvelOnglet(sel[0]) })
@@ -2933,6 +3231,14 @@ fun ZoneContenu(vm: ExplorerVM, ctx: Context, proprietes: (Element) -> Unit) {
     }
     val long: (Element) -> Unit = { e -> if (vm.selection.isEmpty() && !vm.dansCorbeille) vm.menuFichier = e.fichier else vm.basculer(e) }
     if (vm.chargement && liste.isEmpty()) { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }; return }
+    if (vm.resultats == null && !vm.dansCorbeille) {
+        val tousEl = vm.elements
+        val familles = remember(tousEl) { tousEl.filter { !it.dossier }.groupingBy { Famille.de(it.ext) }.eachCount().toList().sortedBy { it.first.ordinal } }
+        if (familles.size > 1 || vm.filtreFamille != null) LazyRow(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentPadding = PaddingValues(horizontal = 8.dp)) {
+            item { Choix("Tout (${tousEl.size})", vm.filtreFamille == null) { vm.filtreFamille = null; vm.aucun() } }
+            items(familles) { (f, nb) -> Choix("${f.icone} ${f.libelle} ($nb)", vm.filtreFamille == f) { vm.filtreFamille = if (vm.filtreFamille == f) null else f; vm.aucun() } }
+        }
+    }
     if (liste.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(30.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Text(if (vm.dansCorbeille) "🗑️" else if (vm.filtre.isNotBlank()) "🔎" else "📂", fontSize = 52.sp)
